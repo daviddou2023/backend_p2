@@ -3,18 +3,18 @@ uvicorn
 celery
 redis
 flower
-sqlalchemy>=2.0,<3.0
+sqlalchemy[asyncio]>=2.0,<3.0
 aiosqlite
 asyncpg==0.29.0
 psycopg2-binary==2.9.9
 # Observability
-opentelemetry-distro==0.45b0
-opentelemetry-exporter-otlp==1.24.0
-opentelemetry-instrumentation-fastapi==0.45b0
-opentelemetry-instrumentation-celery==0.45b0
-opentelemetry-instrumentation-sqlalchemy==0.45b0
-opentelemetry-instrumentation-redis==0.45b0
-opentelemetry-instrumentation-requests==0.45b0
+opentelemetry-distro==0.64b0
+opentelemetry-exporter-otlp==1.43.0
+opentelemetry-instrumentation-fastapi==0.64b0
+opentelemetry-instrumentation-celery==0.64b0
+opentelemetry-instrumentation-sqlalchemy==0.64b0
+opentelemetry-instrumentation-redis==0.64b0
+opentelemetry-instrumentation-requests==0.64b0
 # Scraper
 beautifulsoup4
 pydantic
@@ -22,3 +22,4 @@ pydantic-settings
 requests
 tenacity
 pybreaker
+setuptools>=70,<82

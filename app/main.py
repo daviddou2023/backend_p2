@@ -14,11 +14,13 @@ from app.api.router import api_router
 # SQLAlchemy 的 Base.metadata 只有在模型类被导入（定义）时才会登记表结构。
 import app.models.job
 
-from app.core.telemetry import init_tracer, instrument_fastapi
+
+from app.core.telemetry import init_tracer, instrument_fastapi, instrument_celery
 
 # 在创建 FastAPI 应用之前初始化追踪器，服务名设为 "api-service"
 # 配置 OpenTelemetry 的 TracerProvider，让后续产生的span能够上报到 Jaeger
 init_tracer("api-service")
+instrument_celery(None)  # API 发布任务时创建 Span，并把追踪上下文写入消息
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
