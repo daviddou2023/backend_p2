@@ -1,49 +1,55 @@
-# Windows 11 Local Setup Guide
+# Windows 11 本地环境搭建指南
 
-Running distributed systems like Celery and Redis on Windows requires specific configurations, as these tools are primarily designed for Linux environments.
+在 Windows 上运行 Celery、Redis 等分布式系统组件需要特别配置，因为这些工具主要面向 Linux 环境。
 
-## Option 1: Docker Desktop (Recommended)
+## 方案一：Docker Desktop（推荐）
 
-The industry-standard way to develop on Windows 11 is using **Docker Desktop with the WSL 2 backend**. This gives you a real Linux kernel, ensuring your local environment matches production.
+在 Windows 11 上，可以使用 **Docker Desktop + WSL 2 后端**进行开发。这样能够运行 Linux 容器，使本地环境更接近生产环境。
 
-1.  **Install Docker Desktop**: Download from [docker.com](https://www.docker.com/products/docker-desktop/).
-2.  **Enable WSL 2**: Docker Desktop will prompt you to enable WSL 2 during installation.
-3.  **Run the Project**:
-    ```powershell
-    docker-compose up --build
-    ```
-    This works out-of-the-box without any code changes.
+1. **安装 Docker Desktop**：从 [docker.com](https://www.docker.com/products/docker-desktop/) 下载。
+2. **启用 WSL 2**：安装过程中，Docker Desktop 会提示启用 WSL 2。
+3. **运行项目**：
+   ```powershell
+   docker compose up --build
+   ```
+   此命令会构建并启动 Compose 中定义的服务；当前镜像的 Python 版本问题见下文。
 
 ---
 
-## Option 2: Native Windows (Without Docker)
+## 方案二：直接在 Windows 上运行（不使用 Docker）
 
-If you cannot use Docker, you must apply specific workarounds.
+如果无法使用 Docker，需要采取一些兼容措施。
 
-### 1. Redis on Windows
-Redis does not officially support Windows.
-- **Solution A (WSL)**: Install Redis inside a WSL Ubuntu terminal: `sudo apt-get install redis-server`.
-- **Solution B (Memurai)**: Use [Memurai](https://www.memurai.com/), a Redis-compatible cache for Windows.
+### 1. 在 Windows 上运行 Redis
 
-### 2. Celery on Windows
-Celery's default execution pool (`prefork`) does **not** work on Windows. You will see errors about "spawn" or the worker will hang.
+Redis 官方不直接支持 Windows。
 
-**Workaround**: You must run the worker with the `solo` or `threads` pool.
+- **方案 A（WSL）**：在 WSL 的 Ubuntu 终端中安装 Redis：`sudo apt-get install redis-server`。
+- **方案 B（Memurai）**：使用与 Redis 兼容的 Windows 缓存服务 [Memurai](https://www.memurai.com/)。
 
-#### Steps to Run Manually:
+### 2. 在 Windows 上运行 Celery
 
-1.  **Start Redis** (via WSL or Memurai) on port `6379`.
-2.  **Install Dependencies**:
-    ```powershell
-    pip install -r requirements.txt
-    ```
-3.  **Start FastAPI** (Terminal 1):
-    ```powershell
-    uvicorn app.main:app --reload
-    ```
-4.  **Start Celery Worker** (Terminal 2):
-    > [!IMPORTANT]
-    > Note the `--pool=solo` flag. This is required for Windows.
-    ```powershell
-    celery -A app.worker.celery worker --loglevel=info --pool=solo
-    ```
+Celery 默认的执行池（`prefork`）不支持直接在 Windows 上运行，可能出现与 `spawn` 有关的错误，或导致 Worker 卡住。
+
+**解决方法**：使用 `solo` 或 `threads` 执行池启动 Worker。
+
+#### 手动启动步骤
+
+1. **启动 Redis**：通过 WSL 或 Memurai，在端口 `6379` 上运行。
+2. **安装依赖**：
+   ```powershell
+   pip install -r requirements.txt
+   ```
+3. **启动 FastAPI**（终端 1）：
+   ```powershell
+   uvicorn app.main:app --reload
+   ```
+4. **启动 Celery Worker**（终端 2）：
+   > [!IMPORTANT]
+   > 注意 `--pool=solo` 参数；在 Windows 上直接运行时需要指定兼容的执行池。
+
+   ```powershell
+   celery -A app.core.celery_app.celery_app worker --loglevel=info --pool=solo
+   ```
+
+当前 `Dockerfile` 使用 Python 3.9，但模型代码使用了 `StrEnum`、`datetime.UTC` 等较新接口。直接构建或按上述步骤本地运行前，需要选用兼容的 Python 版本；本文只说明启动方式，不能保证现有镜像可直接运行。

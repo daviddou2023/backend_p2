@@ -56,7 +56,7 @@ class DatabaseTask(Task):
         job_id = kwargs.get('job_id') or (args[0] if args else None)
         if job_id:
             with SessionLocal() as db:
-                job = db.query(Job).filter(Job.id == job_id).first()
+                job = db.get(Job, job_id)
                 if job:
                     job.status = JobStatus.SUCCESS.value # 更新状态
                     job.result_payload = retval # 写入任务返回值
@@ -67,7 +67,7 @@ class DatabaseTask(Task):
         job_id = kwargs.get('job_id') or (args[0] if args else None)
         if job_id:
             with SessionLocal() as db:
-                job = db.query(Job).filter(Job.id == job_id).first()
+                job = db.get(Job, job_id)
                 if job:
                     job.status = JobStatus.FAILED.value
                     # 将错误写入日志
@@ -80,7 +80,7 @@ class DatabaseTask(Task):
         job_id = kwargs.get('job_id') or (args[0] if args else None)
         if job_id:
             with SessionLocal() as db:
-                job = db.query(Job).filter(Job.id == job_id).first()
+                job = db.get(Job, job_id)
                 if job:
                     job.retry_count += 1
                     # 将警告写入日志
@@ -111,7 +111,7 @@ def process_vector_data(self, job_id: str, vector_data: list[float], metadata: d
     """
     # 1. 标记 RUNNING + 记录开始时间
     with SessionLocal() as db:
-        job = db.query(Job).filter(Job.id == job_id).first()
+        job = db.get(Job, job_id)
         if job:
             job.status = JobStatus.RUNNING.value
             job.started_at = datetime.datetime.now(datetime.UTC)
@@ -167,7 +167,7 @@ def scrape_website(self, job_id: str, url: str):
     Scrapes a website and extracts metadata.
     """
     with SessionLocal() as db:
-        job = db.query(Job).filter(Job.id == job_id).first()
+        job = db.get(Job, job_id)
         if job:
             job.status = JobStatus.RUNNING.value
             job.started_at = datetime.datetime.now(datetime.UTC)

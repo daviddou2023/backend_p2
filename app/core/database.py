@@ -1,20 +1,22 @@
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
-from sqlalchemy.orm import sessionmaker, declarative_base
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.orm import DeclarativeBase, sessionmaker
 from sqlalchemy import create_engine
 from app.core.config import settings
 
 # Async for FastAPI
 engine = create_async_engine(settings.DATABASE_URL, echo=False) # 异步驱动 URL
 # 构建会话工厂
-AsyncSessionLocal = sessionmaker(
-    engine, class_=AsyncSession, expire_on_commit=False
-)
+AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 # Sync for Celery
 sync_engine = create_engine(settings.SYNC_DATABASE_URL, echo=False) # 同步驱动 URL
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=sync_engine)
+SessionLocal = sessionmaker(
+    bind=sync_engine, autocommit=False, autoflush=False
+)
 
-Base = declarative_base() # 所有 ORM 模型（Job、JobLog 等）都继承它
+class Base(DeclarativeBase):
+    """Base class for all ORM models."""
 
 async def get_db():
     # 每个请求开一个会话，请求结束自动关闭

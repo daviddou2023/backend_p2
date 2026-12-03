@@ -1,108 +1,97 @@
-# Azure AKS Infrastructure Sizing Guide
+# Azure AKS 基础设施资源规划指南
 
-This document outlines the infrastructure sizing calculations and configuration recommendations for hosting the Long Running API application on Azure Kubernetes Service (AKS).
+本文给出 Long Running API Demo 部署到 Azure Kubernetes Service（AKS）时的**示例估算**。当前仓库只提供 Docker Compose，没有 Helm Chart、KEDA 或 AKS 部署文件。以下数字是规划假设，必须通过真实压测与成本评估调整。
 
-## 1. Architecture Overview
+## 1. 组件概览
 
-The application consists of three main components:
-*   **Web API (FastAPI)**: Handles HTTP requests, submits tasks to the queue, and provides status updates. Stateless and CPU-bound during request handling.
-*   **Worker (Celery)**: Processes background tasks. CPU and Memory intensive depending on the workload (vector processing).
-*   **Message Broker (Redis)**: Manages the task queue and stores task results.
+- **Web API（FastAPI）**：处理 HTTP 请求、提交任务、查询状态并维持 SSE 连接；数据库和 Redis 等 I/O 也会影响容量。
+- **Worker（Celery）**：处理后台任务。向量任务当前主要是模拟等待与外部服务调用，抓取任务涉及网络 I/O；实际资源需求取决于工作负载。
+- **Redis**：充当 Celery Broker 与 Result Backend。
+- **PostgreSQL**：保存任务与日志。当前 Compose 使用命名卷；云部署应另行规划托管数据库、备份和连接数。
 
-## 2. Sizing Assumptions
+## 2. 容量估算假设
 
-To demonstrate the sizing calculations, we assume the following baseline load profile. **These values should be adjusted based on actual load testing results.**
+以下只是演示用的负载模型：
 
-*   **Peak API Request Rate**: 100 requests per second (RPS).
-*   **Peak Concurrent Tasks**: 1,000 tasks in the queue/processing.
-*   **Average Task Duration**: 30 seconds.
-*   **Task Resource Profile (Estimated)**:
-    *   0.5 vCPU
-    *   512 MiB Memory
+- API 峰值请求速率：每秒 100 次（100 RPS）。
+- 队列中和正在处理的任务总数：1,000。
+- 平均任务时长：30 秒。
+- 每个任务暂按 0.5 vCPU、512 MiB 内存估计。
 
-## 3. Component Sizing & Configuration
+这些数字不能从当前模拟任务直接推导。尤其要区分“积压任务数”“期望并发数”和“期望完成时间”。
 
-### 3.1 Web API (Stateless)
+## 3. 各组件资源
 
-The Web API is primarily I/O bound (waiting for Redis) but requires CPU for request parsing and serialization.
+### 3.1 Web API
 
-*   **Pod Sizing**:
-    *   **Requests**: 250m CPU, 256Mi Memory
-    *   **Limits**: 500m CPU, 512Mi Memory
-*   **Scalability (HPA)**:
-    *   Use **Horizontal Pod Autoscaler (HPA)** based on CPU utilization.
-    *   **Target CPU**: 70%
-    *   **Min Replicas**: 3 (for high availability)
-    *   **Max Replicas**: Calculated as `(Peak RPS / RPS per Pod) * Buffer`.
-        *   *Assumption*: 1 Pod can handle 20 RPS.
-        *   *Calculation*: `(100 / 20) * 1.5 (buffer) = 7.5` -> **8 Replicas**.
+示例 Pod 配置：
 
-### 3.2 Worker (Background Processing)
+- Requests：250m CPU、256 MiB 内存。
+- Limits：500m CPU、512 MiB 内存。
+- HPA 目标 CPU 使用率：70%。
+- 最少副本：3；最多副本需结合压测确定。
 
-The Worker is the heavy lifter. Sizing is directly proportional to the number of concurrent tasks and the desired processing latency.
+若假设每个 Pod 能稳定处理 20 RPS，且留 1.5 倍余量，则：
 
-*   **Pod Sizing**:
-    *   **Requests**: 500m CPU, 512Mi Memory (Matches task profile to ensure 1:1 mapping or predictable packing)
-    *   **Limits**: 1000m CPU, 1Gi Memory (Allow bursting for short spikes)
-*   **Scalability (KEDA)**:
-    *   Use **KEDA (Kubernetes Event-driven Autoscaling)** to scale based on Redis queue length.
-    *   **Trigger**: `redis` scaler.
-    *   **Target Queue Length**: 5 (Scale up if more than 5 tasks are waiting per pod).
-    *   **Max Replicas**: Calculated as `Peak Concurrent Tasks / Target Queue Length`.
-        *   *Calculation*: `1000 / 5 = 200` -> **200 Replicas** (This is a theoretical max; practically limited by node pool size).
+```text
+(100 RPS / 20 RPS/Pod) × 1.5 = 7.5 → 约 8 个 Pod
+```
 
-### 3.3 Redis (Broker & Backend)
+SSE 长连接数也应单独纳入连接、内存和代理超时容量评估。
 
-*   **Service**: Azure Cache for Redis.
-*   **Tier**: **Standard C1** (1 GB, up to 1,000 client connections) is a good starting point.
-*   **Upgrade Trigger**: If memory usage > 70% or if CPU load on Redis instance is high due to high connection churn. For production with high reliability requirements, consider **Premium P1** for persistence and better network performance.
+### 3.2 Worker
 
-## 4. Infrastructure Sizing (AKS Cluster)
+示例 Pod 配置：
 
-### 4.1 Node Pools
+- Requests：500m CPU、512 MiB 内存。
+- Limits：1000m CPU、1 GiB 内存。
+- 可使用 KEDA 根据 Redis 队列长度扩容；当前项目未提供 KEDA 配置。
 
-We recommend separating system components from application workloads.
+若把每个副本的目标待处理队列长度设为 5，直接计算 `1000 / 5 = 200` 只得到一个**粗略上限示意**。实际副本需求还取决于到达速率、任务时长、每个 Worker 的并发设置、节点配额和允许的排队时间；不能把该公式当成容量结论。
 
-#### System Node Pool
-*   **Purpose**: Runs CoreDNS, metrics-server, KEDA operator, ingress controllers, etc.
-*   **VM Size**: **Standard_DS2_v2** (2 vCPU, 7 GB RAM).
-*   **Count**: 2-3 nodes (Fixed).
+### 3.3 Redis 与 PostgreSQL
 
-#### User Node Pool (Application Workload)
-*   **Purpose**: Runs Web API and Worker pods.
-*   **VM Size**: **Standard_D4s_v5** (4 vCPU, 16 GB RAM).
-    *   *Rationale*: Good balance of CPU/Memory for general compute.
-*   **Capacity Calculation**:
-    *   **Allocatable Resources per Node**: ~3.8 vCPU, ~14 GB RAM (after OS/Kubelet overhead).
-    *   **Web API Demand**: 8 Replicas * 0.25 CPU = 2 vCPU.
-    *   **Worker Demand**: 200 Replicas * 0.5 CPU = 100 vCPU.
-    *   **Total CPU Needed**: 102 vCPU.
-    *   **Nodes Needed**: `102 / 3.8` ≈ 27 Nodes.
-*   **Cluster Autoscaler**:
-    *   **Min Nodes**: 2 (Cost saving during low load).
-    *   **Max Nodes**: 30 (To handle peak load + buffer).
+Redis 可从满足容量、持久化与可用性要求的托管服务规格开始评估。原示例以 Standard C1（约 1 GB）作为起点，并建议在内存、连接数或 CPU 接近限制时升级；具体产品规格和价格以云服务当前文档为准。若需要在 Broker 重启后恢复消息，要单独验证持久化和重投递行为。
 
-## 5. Summary of Configuration
+PostgreSQL 的存储、连接数、日志增长和备份策略也要纳入预算。当前每个 API/Worker 进程都会创建自己的 SQLAlchemy Engine 和连接池。
 
-| Component | Resource Requests | Resource Limits | Scaling Metric | Scale Target |
-| :--- | :--- | :--- | :--- | :--- |
-| **Web API** | 250m CPU, 256Mi Mem | 500m CPU, 512Mi Mem | CPU Utilization | 70% |
-| **Worker** | 500m CPU, 512Mi Mem | 1000m CPU, 1Gi Mem | Redis List Length | 5 items |
-| **Redis** | N/A (PaaS) | N/A (PaaS) | Memory/Connections | N/A |
-| **AKS Nodes**| N/A | N/A | Pending Pods | N/A |
+## 4. AKS 节点池示例
 
-## 6. Scalability & Reliability Considerations
+建议将系统组件与应用工作负载分开规划：
 
-To ensure the system is robust and can handle varying loads, consider the following scalability mechanisms and reliability best practices for each layer.
+- **系统节点池**：运行 CoreDNS、指标服务、KEDA Operator 和 Ingress。原方案示例为 2～3 个 `Standard_DS2_v2` 节点。
+- **应用节点池**：运行 API 和 Worker。原方案示例为 `Standard_D4s_v5`（4 vCPU、16 GB 内存）。
 
-| Layer | Scalability Point | Scalability Mechanism | Reliability & Config Considerations |
+沿用示例中的 **8 个 API Pod**、**200 个 Worker Pod**：
+
+```text
+API CPU 请求量：8 × 0.25 = 2 vCPU
+Worker CPU 请求量：200 × 0.5 = 100 vCPU
+合计：102 vCPU
+若每节点可分配 3.8 vCPU：102 / 3.8 ≈ 27 个节点
+```
+
+因此原方案给出节点自动扩缩范围 2～30。这只计算 CPU 请求量，还未核算内存、Pod 数上限、可用区、系统预留、实际调度碎片和高峰持续时间。
+
+## 5. 配置摘要
+
+| 组件 | 示例 Requests | 示例 Limits | 扩容指标 |
 | :--- | :--- | :--- | :--- |
-| **Ingress** | Ingress Controller / Load Balancer | **Azure App Gateway / Load Balancer**: Auto-scales based on traffic. | • Enable **WAF** for security.<br>• Use **Multi-zone** deployment for high availability.<br>• Configure proper **timeouts** for long-running connections (if using SSE). |
-| **Web API** | FastAPI Pods | **HPA (Horizontal Pod Autoscaler)**: Scales based on CPU/Memory usage. | • **Readiness Probes**: Ensure traffic only goes to healthy pods.<br>• **Pod Anti-Affinity**: Spread pods across different nodes/zones.<br>• **Pod Disruption Budget (PDB)**: Ensure min available replicas during upgrades. |
-| **Queue** | Redis | **Vertical Scaling**: Upgrade tier (C1 -> P1).<br>**Clustering**: Shard data (advanced). | • **Persistence**: Enable RDB/AOF backups (Premium tier).<br>• **Replicas**: Use primary-replica architecture for failover.<br>• **Connection Pooling**: Use connection pools in app to avoid exhaustion. |
-| **Worker** | Celery Workers | **KEDA**: Scales based on Redis List length (queue depth). | • **Graceful Shutdown**: Handle `SIGTERM` to finish active tasks before stopping.<br>• **Idempotency**: Ensure tasks can be safely retried if interrupted.<br>• **Dead Letter Queue**: Handle failed tasks to prevent blocking. |
-| **Compute** | AKS Nodes | **Cluster Autoscaler**: Adds/removes nodes based on pending pods. | • **System Node Pool**: Isolate system pods from app workloads.<br>• **Spot Instances**: Use for workers (with retry logic) to save costs.<br>• **Over-provisioning**: Keep a small buffer of spare nodes for faster scale-up. |
+| Web API | 250m CPU、256 MiB | 500m CPU、512 MiB | CPU 使用率与连接指标 |
+| Worker | 500m CPU、512 MiB | 1000m CPU、1 GiB | 队列长度、处理速率与任务时长 |
+| Redis | 托管服务规格 | 由服务规格决定 | 内存、连接数与吞吐 |
+| AKS 节点 | 节点池配置 | 节点池配置 | Pending Pod 与资源压力 |
 
-## 7. Cost Optimization Tips
-*   **Spot Instances**: Use Spot instances for the Worker node pool since Celery tasks can be retried if a node is preempted. This can save up to 90% on compute costs.
-*   **Auto-shutdown**: For non-production environments, schedule cluster shutdown during off-hours.
+## 6. 扩容与可靠性
+
+| 层 | 机制 | 需要检查的事项 |
+| :--- | :--- | :--- |
+| Ingress | 负载均衡、WAF | SSE 连接超时、代理缓冲、多可用区 |
+| API | HPA | 就绪探针、反亲和、Pod 中断预算 |
+| Redis | 规格升级、复制 | 持久化、故障切换、连接池 |
+| Worker | KEDA | 优雅停止、任务重复执行、重试与死信处理 |
+| 节点 | Cluster Autoscaler | 系统节点隔离、预留容量、扩容速度 |
+
+## 7. 成本优化
+
+在可重试、可幂等且允许中断的 Worker 任务上，可以评估 Spot 节点；它不能替代任务恢复机制。非生产环境可在空闲时段停用集群或缩容。最终成本应按真实负载、数据库和 Redis 托管服务费用综合计算。

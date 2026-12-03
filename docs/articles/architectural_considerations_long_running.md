@@ -1,279 +1,193 @@
-# Architectural Considerations for Long-Running API Workloads  
-**By Naveen Garla Surendra — Lead Technical Architect**
+# 长时间运行的 API 工作负载：架构设计考量
 
-## TL;DR
-*   **The Constraint**: Synchronous HTTP imposes a strict "Chain of Timeouts" (Browser → LB → App) that limits operation duration.
-*   **The Pattern**: Decouple the *Request* (Intent) from the *Process* (Execution) using the Async Worker pattern.
-*   **The Trade-off**: Asynchronous systems introduce complexity (state management, eventual consistency) to buy reliability and scale.
-*   **The Mandate**: Distributed workloads must be designed for "At-Least-Once" delivery, requiring strict idempotency.
+**原作者：Naveen Garla Surendra — 首席技术架构师**
+**本文为中文整理版；其中的案例、数字和建议属于通用架构讨论，不代表本项目已经实现对应能力。**
 
----
+## 内容提要
 
-## Introduction: The Fallacy of Synchronous Design
-
-In distributed system architecture, few patterns are as deceptively simple as the synchronous Request-Response cycle. It is the default interaction model for the web: a client sends a request, and blocks until the server returns a result.
-
-For transactional workloads—retrieving a user profile or updating a record—this model is efficient. However, it relies on a critical assumption: **that the duration of the work is negligible compared to the tolerance of the client.**
-
-When this assumption is applied to long-running business processes—generating complex reports, ingesting bulk data, or performing AI inference—the architecture fragile.
-
-### The Reactive Trap
-A common operational anti-pattern is attempting to accommodate these workloads by extending timeout configurations. Teams often increase Load Balancer limits or proxy read timeouts in response to `504 Gateway Timeout` errors.
-
-This is a **reactive** measure that introduces significant stability risks:
-1.  **Resource Starvation**: Long-lived connections consume worker threads, reducing the system's capacity to handle concurrent traffic.
-2.  **Failure Coupling**: The availability of the system becomes tightly coupled to the processing time of the slowest job.
-3.  **Indeterminacy**: Network interruptions result in lost state, leaving the client unsure if the operation succeeded or failed.
-
-### The Proactive Architect
-As Lead Architects, our responsibility is to identify these "heavy" workloads during the design phase and decouple them from the synchronous path. We must move from an architecture that *attempts* to complete work inline to one that *schedules* work reliability.
-
-This article outlines the architectural patterns required to bridge the gap between human expectation (responsiveness) and machine reality (processing latency), transforming fragile synchronous flows into robust asynchronous pipelines.
+- **约束**：同步 HTTP 请求会依次受到浏览器、负载均衡器、代理和应用服务器超时设置的限制。
+- **模式**：用异步 Worker 将“接受请求”与“执行任务”分开。
+- **取舍**：异步系统提高响应能力，但会增加状态管理、最终一致性和故障恢复的复杂度。
+- **可靠性**：消息可能至少投递一次，任务设计应能处理重复执行。
 
 ---
 
-## 1. The Real-Time Illusion: Resolving the Expectation Gap
+## 引言：同步设计的局限
 
-To design effective systems, we must first acknowledge the physical constraints of our infrastructure. The expectation of a linear `Request → Process → Response` flow is an abstraction that breaks down under load.
+同步请求与响应是常见的 Web 交互方式：客户端发出请求，并等待服务器返回结果。对读取用户资料或更新一条记录等短操作，这种方式通常合适。它隐含的前提是：工作时间远小于客户端可以接受的等待时间。
 
-### The Enterprise Reality
-Real-world enterprise workflows do not fit into the ~100ms budget of a standard interaction:
-*   **Financial Reporting**: Aggregation of high-volume transaction data (Minutes).
-*   **Data Ingestion**: Sanitization and loading of bulk datasets (Minutes to Hours).
-*   **Generative AI**: Inference tasks on large language models (Seconds to Minutes).
-*   **External Integrations**: Dependencies on legacy systems with variable latency (Indeterminate).
+生成复杂报表、批量导入数据或执行 AI 推理可能持续数分钟。把这些工作放进一次 HTTP 请求，会让业务执行时间与连接寿命绑在一起。
 
-### The Architectural Shift
-When we force these workloads into a synchronous model, we capture the user's browser in a hostage situation, forcing them to wait for a server processing loop. This creates a brittle dependency.
+### 被动延长超时的陷阱
 
-**The Solution**: We must shift our mental model from **Execution** to **Orchestration**.
-*   **Synchronous**: "I will do this now and return the result."
-*   **Asynchronous**: "I have accepted your request and will guarantee its execution."
+遇到 `504 Gateway Timeout` 后，团队可能先调高负载均衡器或代理超时。这会带来三类风险：
 
-This shift allows the API to remain responsive (returning in milliseconds) while the heavy lifting occurs in a decoupled, scalable environment. It transforms a potential timeout into a managed workflow.
+1. **资源占用**：长连接占用连接、线程或其他服务器资源。
+2. **故障耦合**：最慢任务的耗时直接影响请求链路。
+3. **结果不确定**：网络断开后，客户端难以判断任务是否已经执行成功。
 
-> **Key Takeaway**: Synchronous architecture rewards speed of thought. Asynchronous architecture rewards clarity of design.
+设计阶段就识别长任务，并把“提交”与“执行”分离，通常更容易建立清晰的任务状态和恢复流程。
 
 ---
 
-## 2. The Chain of Timeouts
+## 1. 即时响应的预期与现实
 
-A common query from engineering teams facing 504 errors is: *"Can we just increase the timeout configuration?"*
+很多企业流程并不能在常见交互延时内完成：
 
-This question betrays a misunderstanding of how modern web infrastructure is layered. There is no single "timeout" switch. An API request traverses a **Chain of Timeouts**, and the connection will be terminated by the **weakest link** in that chain.
+- **财务报表**：汇总大量交易记录，可能需要数分钟。
+- **数据导入**：清洗和加载批量数据，可能需要数分钟到数小时。
+- **生成式 AI**：推理可能需要数秒到数分钟。
+- **外部系统集成**：受外部接口时延与故障影响。
 
-### The Hidden Infrastructure Layers
-To successfully hold a connection open for 5 minutes, every single layer in the transit path must agree to the wait:
-
-1.  **The User Agent (Browser)**: While Chrome/Edge ostensibly allow 5-minute timeouts, user patience typically expires within seconds, leading to page refreshes (and duplicate requests).
-2.  **The Load Balancer (Cloud Edge)**:
-    *   **Azure App Gateway V1**: Hard limit of **30 seconds**.
-    *   **AWS ALB**: Defaults to 60 seconds.
-3.  **The Ingress Controller (Cluster Edge)**:
-    *   **Nginx**: Defaults to 60 seconds (`proxy_read_timeout`).
-4.  **The Application Server (Compute)**:
-    *   **Gunicorn/Uvicorn**: Worker processes have short timeouts (often 30s) to prevent "zombie" processes from leaking memory.
-
-### The "Works on Local" Trap
-This layering explains the most common debugging frustration: *Why does it work on my machine but fail in UAT?*
-
-In a local development environment, the developer hits `localhost:8000` directly, bypassing the Load Balancer and Ingress. They might configure their local Uvicorn to wait 10 minutes, observing success. When deployed to a staging environment behind an Ingress Controller, the request is severed at 60 seconds, regardless of the application config.
-
-### The Security Implication: DDoS by Design
-Even if one *could* align configurations across all four layers—a significant challenge in Infrastructure-as-Code governance—doing so creates a severe vulnerability.
-
-Web servers have a finite number of worker threads (e.g., `2 * CPU_Cores`). If an API allows 10-minute connections, a malicious actor (or a retry storm) needs only a small number of open connections to exhaust the thread pool. The server becomes unresponsive to *all* traffic, effectively self-inflicting a Denial of Service.
-
-> **Key Takeaway**: Timeouts are an architectural constraint, not a configuration detail. We must design *around* them, not *through* them.
+同步接口承诺“完成工作后返回结果”；异步接口承诺“接受请求，并提供后续查询执行结果的途径”。API 可以尽快返回任务 ID，后台再逐步处理。后者还需要明确：任务是否真正入队、失败如何恢复、结果保存在哪里。
 
 ---
 
-## 3. The Async Worker Pattern
+## 2. 多层超时链
 
-To solve the timeout problem, we must fundamentally alter the contract between Client and Server. We move from a synchronous **Blocking** model to an asynchronous **Polling** (or Streaming) model. This is industry-standard "Async Worker Pattern."
+一次请求可能经过浏览器、云负载均衡器、Ingress、反向代理和应用服务器。只调整其中一层，无法保证连接持续五分钟；最终能等待多久取决于整个链路的配置。
 
-### Decoupling Intent from Execution
-In this architecture, the API endpoint no longer performs the heavy lifting. Its role shifts from **Worker** to **Dispatcher**.
+原文举出的超时数字是示例，云服务版本与配置会变化，应以部署环境的实际设置为准。开发机直连 `localhost` 时绕过了部分基础设施，因此“本地能运行”不等于预发布或生产环境也能保持同样时长。
 
-1.  **Request**: The Client submits a payload (e.g., `POST /reports`).
-2.  **Ack**: The API validates the request, pushes a task to a **Message Broker**, and immediately returns `202 Accepted` with a `job_id`.
-3.  **Process**: A separate **Worker Service**, decoupled from the HTTP layer, consumes the message and executes the logic.
-4.  **Result**: The Worker writes the final state to a persistent **Data Store**.
+延长连接时间还会提高资源占用和拒绝服务风险。实际影响取决于服务器使用的并发模型、连接数上限及请求处理方式，不能简单地把每条异步连接等同于一个线程。
 
-![Async Worker Pattern Architecture](../images/async-request-reply.png)
-*Figure 1 — Example Async Request-Reply Architecture: The diagram illustrates one possible long-running workload (video transcoding) using an async job queue, background workers, durable job metadata, and a client status polling API. The same pattern applies to any long-running process such as report generation, ETL, AI inference, or bulk uploads.*
-
-### The "Shock Absorber" Effect
-Beyond solving timeouts, this pattern introduces a critical resilience trait: **Backpressure**.
-
-In a synchronous system, traffic spikes translate directly to resource exhaustion. If 1,000 users click "Generate Report" simultaneously, the server attempts to spawn 1,000 threads, running out of RAM and crashing.
-
-In an asynchronous system, the **Message Broker** acts as a shock absorber. It queues the 1,000 requests instantly. The Worker pool then processes them at a controlled rate (e.g., 5 at a time). The system remains stable and responsive, converting a dangerous **Traffic Spike** into a manageable **Processing Stream**.
-
-> **Key Takeaway**: The Message Broker protects your compute resources from your users.
+> **设计要点**：把超时当作链路约束，设计任务提交、查询与恢复流程。
 
 ---
 
-## 4. Message Broker Selection: A Strategic Decision
+## 3. 异步 Worker 模式
 
-Selecting the "buffer" (Broker) is not just an infrastructure choice of "what do we have installed?"; it is an architectural decision about **Reliability Guarantees** versus **Operational Complexity**.
+异步 Worker 改变客户端与服务端的约定：
 
-Not all queues are created equal. The Lead Architect must map the business requirement to the correct broker tier.
+1. **提交**：客户端发送请求，例如 `POST /reports`。
+2. **接受**：API 校验请求、保存任务，并返回 `202 Accepted` 和 `job_id`。
+3. **处理**：Worker 从 Broker 领取任务并执行。
+4. **落库**：Worker 保存结果与终态；客户端轮询或订阅进度。
 
-| Broker Tier | Technology Candidates | Best For | The Trade-off |
+![异步请求与响应架构示例](../images/async-request-reply.png)
+
+*图 1：以视频转码为例的异步任务链。报告生成、ETL、AI 推理和批量上传也可以使用类似模式。*
+
+### 缓冲流量高峰
+
+假设一千个用户同时提交报表任务，同步执行可能迅速耗尽应用资源。Broker 可以先保存待处理消息，Worker 池按可控并发处理。这个缓冲只解决部分问题：还必须限制队列长度、提交速率和任务数据量，避免积压无限增长。
+
+本项目采用 FastAPI、Redis Broker、Celery Worker 和 PostgreSQL，具体链路见 [系统架构](../architecture.md)。
+
+---
+
+## 4. 如何选择消息 Broker
+
+Broker 选择关系到路由能力、可靠性、运维成本和团队经验。
+
+| 类型 | 候选技术 | 常见场景 | 取舍 |
 | :--- | :--- | :--- | :--- |
-| **Tier 1: Lightweight** | **Redis**, **Azure Queue Storage**, **AWS SQS** | High-throughput, simple "Fire & Forget" tasks, or simple background jobs. | Limited routing capabilities. Redis requires AOF persistence for durability. |
-| **Tier 2: Enterprise** | **RabbitMQ**, **Azure Service Bus**, **ActiveMQ** | Complex workflows requiring "Fan-out" (Pub/Sub), FIFO ordering, or strict Dead Letter Queue (DLQ) governance. | Higher operational overhead (deployment/management) or cost. |
-| **Tier 3: Streaming** | **Kafka**, **Azure Event Hubs**, **Kinesis** | Massive scale telemetry, Event Sourcing, or Analytics pipelines. | **Overkill** for task queues. Complexity in consumer offset management. |
+| 简单任务队列 | Redis、Azure Queue Storage、AWS SQS | 普通后台任务 | 部署较直接，但各产品的持久化与路由能力不同 |
+| 企业消息系统 | RabbitMQ、Azure Service Bus、ActiveMQ | 复杂路由、死信处理和治理 | 配置、运维或费用较高 |
+| 事件流平台 | Kafka、Azure Event Hubs、Kinesis | 大规模事件流与分析 | 消费位点等管理更复杂，普通任务队列未必需要 |
 
-### The "Start Simple" Heuristic
-A common anti-pattern is "Resume Driven Development"—choosing Kafka for a simple email worker.
-
-**Recommendation**:
-1.  **Start with Tier 1** (Redis/SQS) for speed and simplicity.
-2.  **Graduate to Tier 2** (Service Bus/RabbitMQ) only when the business requires advanced governance (e.g., granular DLQ replay, message expiry policies).
-3.  **Avoid Tier 3** (Kafka) for job processing unless you are building an Event Sourcing platform.
-
-> **Key Takeaway**: Do not buy a Ferrari to tow a trailer. Match the broker complexity to the workload criticality.
+可以从满足现有需求的简单方案开始；当业务确实需要高级路由、严格的死信治理或事件流语义时，再引入相应系统。Redis 的 AOF、复制和备份需要按部署目标单独配置，本项目的 Compose 目前没有启用 AOF。
 
 ---
 
-## 5. Failure Handling: The Only Guarantee
+## 5. 失败处理
 
-In distributed systems, failure is not an anomaly; it is a probability. The mark of a sophisticated architecture is not preventing failure, but categorizing it.
+分布式系统无法消除所有故障，首先应区分错误类型。
 
-We must distinguish between two distinct failure archetypes:
+### 暂时性故障
 
-### 1. Transient Failures (The "Hiccup")
-These are temporary disruptions: a database failover, a network timeout, or a rate limit (`429 Too Many Requests`).
-*   **Strategy**: **Retry with Exponential Backoff**.
-*   **Mechanism**: Wait 2s, then 4s, then 8s. Cap the attempts (e.g., 3 retries).
-*   **Outcome**: The system self-heals without human intervention.
+例如数据库短暂切换、网络超时、外部接口限流。通常可以设置**有限次数的重试**、指数退避及抖动；例如等待 2、4、8 秒，同时设置最大次数与总耗时。
 
-### 2. Permanent Failures (The "Poison Pill")
-These are logical errors: a schema violation, a missing file, or a `400 Bad Request` from an external API.
-*   **Strategy**: **Fail Fast and Quarantine**.
-*   **Mechanism**: Do *not* retry. Move the message immediately to a **Dead Letter Queue (DLQ)**.
-*   **Outcome**: Resources are preserved. The failure is isolated for inspection.
-![DLQ Lifecycle](../images/dlq-lifecycle.png)
-*Figure 2 — Example DLQ Lifecycle (Retry → Failure → DLQ → Replay)*
+### 永久性故障
 
-### The DLQ Governance Mandate
-A common operational failure is treating the DLQ as a "Trash Bin" where messages go to die. As an architect, you must enforce the rule: **The DLQ is an Engineer's Inbox.**
+例如请求数据格式错误、文件缺失或明确无法修复的业务校验错误。反复重试只会消耗资源。可以记录失败原因，并转入人工处理流程或死信队列。
 
-Every message in the DLQ represents a failed business transaction. You must build tooling (or use Azure Service Bus Explorer) to:
-1.  **Inspect** the payload.
-2.  **Fix** the underlying bug.
-3.  **Replay** the message back into the main queue.
+![死信队列生命周期示例](../images/dlq-lifecycle.png)
 
-> **Key Takeaway**: Resilience requires distinguishing between "Try Again Later" (Transient) and "Human Intervention Needed" (Permanent).
+*图 2：重试、失败、进入死信队列以及人工重放的示意。*
+
+死信队列不应成为无人查看的垃圾桶。需要能查看消息、修复问题、控制权限，并安全地重新投递。当前项目尚未实现独立的死信队列。
 
 ---
 
-## 6. Idempotency: The Survival Mechanism
+## 6. 幂等性
 
-A defining characteristic of distributed messaging is the "Two Generals' Problem": it is mathematically impossible to guarantee **Exactly-Once** delivery. We must build our systems assuming **At-Least-Once** delivery.
+消息系统在 Worker 崩溃、确认丢失等情况下可能重新投递同一任务。即使 Broker 尽量保证交付，也不能假定业务副作用只会执行一次。重复扣款、重复发送邮件或重复写入结果都需要特别处理。
 
-This means your Worker Service **will** eventually receive the same message twice. This can occur if a worker crashes after processing but before sending the acknowledgement (ACK) to the broker.
-
-### The Architectural Guardrail
-To prevent duplicate side effects (e.g., charging a customer twice), every processor must be **idempotent**.
-
-**Pattern**:
-1.  **Idempotency Key**: Every job includes a unique UUID (e.g., `Correlation-ID`).
-2.  **State Check**: The worker checks a distributed lock (Redis) or the persistence layer before execution.
+一种常见做法是给业务操作分配稳定的幂等键，并结合数据库唯一约束或原子状态转移保护操作。以下是**概念示例**；仅“先检查再写入”存在并发竞态，也不能单独保证外部支付操作只执行一次：
 
 ```python
-# Conceptual Idempotency Logic
 def process_payment(transaction_id):
-    if lock_store.exists(transaction_id):
-        return  # No-op: Already handled
-    
-    # ... Execute Critical Logic ...
-    
-    lock_store.set(transaction_id, "COMPLETED")
+    if already_completed(transaction_id):
+        return existing_result(transaction_id)
+
+    # 实际实现需用原子约束或业务事务防止并发重复执行
+    result = charge_once(transaction_id)
+    save_result(transaction_id, result)
+    return result
 ```
 
-> **Key Takeaway**: Idempotency is not an optional feature; it is a correctness requirement for async systems.
+当前项目设置了 Celery 延迟确认，但尚未实现请求幂等键或 Worker 执行前的幂等保护。
 
 ---
 
-## 7. Auto-Scaling with KEDA
+## 7. 使用 KEDA 扩容 Worker
 
-The final piece of the puzzle is elasticity. How do we scale our workers?
+仅根据 CPU 使用率扩容未必能反映异步 Worker 的繁忙程度。例如等待网络响应的任务可能占用很少 CPU，但 Worker 的执行槽位已经用满。KEDA 可以依据队列长度等指标调整 Kubernetes Worker 副本数。
 
-Traditional autoscaling (HPA) relies on CPU or Memory metrics. This fails for async workers. A worker waiting on a slow I/O operation (e.g., generating a PDF) might use 0% CPU while being 100% busy.
+![根据队列长度自动扩容的示例](../images/keda-autoscaling.png)
 
-### The Supply and Demand Model
-We must scale based on **Supply** (Queue Depth) and **Demand** (Worker Capacity).
+*图 3：KEDA 监测队列积压并调整 Worker 数量的示意。目标队列长度和扩容速度应通过负载数据确定。*
 
-**KEDA (Kubernetes Event-driven Autoscaling)** bridges this gap. It acts as a metric server that tells Kubernetes: *"There are 5,000 items in the Redis list; please spawn 50 pods immediately."*
-
-*   **Lag > Target**: Scale Out.
-*   **Lag = 0**: Scale In (potentially to zero).
-![KEDA Autoscaling Based on Queue Depth](../images/keda-autoscaling.png)
-*Figure 3 — Example KEDA Autoscaling Based on Queue Depth: The diagram illustrates how KEDA scales the worker pool based on the depth of the Redis queue. The autoscaler monitors the queue depth and scales the worker pool to maintain a target lag (e.g., 100 messages in the queue). This ensures cost-efficiency by scaling only when there is work in the queue, rather than provisioning for peak load 24/7.*
-
-This ensures cost-efficiency: you pay for compute only when there is work in the queue, rather than provisioning for peak load 24/7.
+扩容不能替代任务超时、重试和优雅停机设计。当前仓库没有 KEDA 配置；示例容量计算见 [AKS 资源规划指南](../aks_sizing_guide.md)。
 
 ---
 
-## 8. Security Considerations for Async Job Systems
+## 8. 异步任务系统的安全问题
 
-Async systems introduce unique attack vectors that standard API security scanning often misses.
+- **任务标识**：使用难以猜测的 ID（如 UUID）；仍须校验任务所有权，不能只依赖 ID 随机性。
+- **重放权限**：从死信队列重放任务会改变业务状态，应限制给授权人员。
+- **内部信息**：不要在 HTTP 错误中暴露 Broker 地址、凭据或内部队列细节。
+- **最小权限**：API、Worker 与运维工具按职责分配权限。
+- **外部抓取**：允许用户提供 URL 的 Worker 还需防范 SSRF。
 
-*   **Opaque Identifiers**: Never return sequential integers (e.g., `job_id: 104`) to the client. This allows competitors to estimate your transaction volume. Always use UUIDs.
-*   **Replay Authorization**: The ability to "Replay from DLQ" is a powerful tool that effectively modifies state. This action must be restricted to **Admin** roles only (RBAC) to prevent unauthorized data mutation.
-*   **Internal Hygiene**: Queue names and connection strings are internal implementation details. Never expose them in HTTP headers or error messages.
-*   **Credential Isolation**: Segregate worker permissions. The API should have `Write` access to the Queue, but the Worker needs `Listen/Consume` access.
-
----
-
-## 9. Case Study: "NimbusPay" Modernization
-
-> **Context**: NimbusPay (a fictional internal billing platform) provided a "Monthly Reconciliation" feature for enterprise clients.
->
-> **The Problem**: The reconciliation process took 5–7 minutes to aggregate transaction logs. The team attempted to mitigate timeouts by increasing Nginx limits to 600s. However, during end-of-month spikes, the platform suffered cascading failures due to connection thread exhaustion. Error rates topped 18%.
->
-> **The Solution**: The team refactored to an **Async Command Pattern** using Azure Service Bus.
-> *   The API was changed to return `202 Accepted` immediately.
-> *   Jobs were offloaded to a dedicated worker pool scaling via KEDA.
-> *   A strict DLQ policy was implemented for data validation errors.
->
-> **The Result**: 504 errors were eliminated (<1%). Customer support tickets regarding "frozen screens" dropped to near zero. The system now processes 10x the concurrent volume with the same compute footprint.
+本项目当前没有任务鉴权，相关建议见 [安全指南](../security_guidelines.md)。
 
 ---
 
-## 10. Anti-Patterns: What NEVER To Do
+## 9. 案例：NimbusPay 改造
 
-1.  **Polling loops on the Database**: Never have a client poll your primary database every 500ms. Use caching or push mechanisms (SSE/WebSockets).
-2.  **Broker as a Database**: Message Brokers are for *transit*, not *storage*. Do not rely on them for long-term audit history.
-3.  **Infinite Retries**: Always cap retries. An infinite retry loop on a "Poison Pill" message will clog your DLQ and mask other failures.
-4.  **Mixed Workloads**: Do not host heavy background workers in the same process/container as your lightweight API. CPU contention will degrade API latency.
+> 以下为原文中的**虚构案例**，其中的指标不是本项目的测试结果。
 
----
+一家内部计费平台的月度对账需要 5～7 分钟。团队先把 Nginx 超时调到 600 秒，但月底高峰仍出现连接资源耗尽与连锁故障。随后，他们改用 Azure Service Bus 提交异步命令：API 立即返回 `202`；Worker 由 KEDA 扩容；无法处理的数据进入死信流程。原案例描述中，超时错误与页面卡住的反馈减少，并能以相近计算资源处理更多并发请求。
 
-## 11. Final Production Checklist
-
-Before certifying an async architecture for production, ensure you can answer "Yes" to the following:
-
-*   [ ] **State**: Do we persist job metadata in a Database (Postgres/Cosmos), independent of the Queue?
-*   [ ] **Safety**: Is Idempotency enforced on the worker side to prevent duplicate side effects?
-*   [ ] **Resilience**: Do we explicitly distinguish between Transient (Retry) and Permanent (DLQ) failures?
-*   [ ] **Operations**: Do we have tooling to inspect and safely replay DLQ messages?
-*   [ ] **Scale**: Is autoscaling triggered by **Queue Depth** (Lag) rather than CPU?
-*   [ ] **Visibility**: Do we have distributed tracing (Trace ID) linking the API request to the Worker execution?
-
-If "No" appears anywhere on this list, the system is not ready for high-scale production.
+案例说明：当任务耗时与 HTTP 连接寿命脱钩后，可以独立规划队列、执行并发与用户反馈；实际收益仍需用测量数据证明。
 
 ---
 
-## Conclusion
+## 10. 常见反模式
 
-There is a defining moment in every architect's career where they realize:
-> Systems don't fail because engineers are bad. Systems fail because **unpredictability is normal.**
+1. **高频查询主数据库**：每 500 毫秒直接查一次数据库可能放大负载；可考虑缓存、SSE 或更合理的轮询间隔。
+2. **把 Broker 当长期数据库**：队列负责传输，审计历史应写入持久存储。
+3. **无限重试**：永久性错误会持续占用队列和 Worker。
+4. **API 与重任务共进程**：耗时工作与轻量 HTTP 请求争用资源，难以分别扩容。
 
-The goal of a Lead Architect is not just to design happy paths, but to design systems that facilitate **safe recovery** when things inevitably go wrong. By moving from synchronous execution to asynchronous orchestration, you purchase the insurance policy your platform needs to survive success.
+---
 
-**Reader Question**: What is your team's strategy for handling "Poison Pill" messages in production? Share your patterns for DLQ governance in the comments.
+## 11. 上线前核对
 
+- [ ] 任务状态与结果是否独立于 Broker 持久化？
+- [ ] 重复投递和重复提交是否受到保护？
+- [ ] 暂时性与永久性错误是否采取不同策略？
+- [ ] 失败任务是否可检查、修复和安全重放？
+- [ ] Worker 扩容指标是否反映实际积压与处理能力？
+- [ ] API 到 Worker 的链路是否可追踪？
+- [ ] 是否有身份认证、任务所有权和外部 URL 防护？
+
+这份清单是设计讨论的起点，不能单靠勾选判定生产可用。
+
+---
+
+## 结语
+
+长任务系统的核心工作是让提交、执行、失败和恢复都有明确状态。将同步执行改为异步调度后，用户可以尽快获得任务 ID，系统也能独立控制 Worker 并发；与此同时，工程团队必须承担状态一致性、幂等性和运维治理的工作。

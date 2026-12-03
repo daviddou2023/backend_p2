@@ -1,108 +1,39 @@
-# Best Practices & Anti-Patterns for Long-Running Operations
+# 长时间任务：最佳实践与常见问题
 
-This guide outlines critical architectural decisions, caveats, and industry-standard practices for building robust long-running API systems.
+本文结合当前项目说明长时间任务系统的设计取舍。标为“建议”的能力不代表项目已经实现。
 
-## 1. Data Handling: The Claim Check Pattern
+## 1. 大请求体与 Claim Check 模式
 
-### ⚠️ Caveat: Large Payloads in Redis
-Redis is an in-memory store designed for speed, not storage capacity. Storing large payloads (e.g., > 1MB) directly in the Redis queue can lead to:
-*   **OOM (Out of Memory)** errors.
-*   **Network Saturation** during task serialization/deserialization.
-*   **High Latency** for all operations on the Redis instance.
-
-### ✅ Best Practice: Claim Check Pattern
-Instead of sending the actual data through the queue, store the data in a blob store (like Azure Blob Storage or AWS S3) and pass only the **reference (URL/Path)** to the worker.
-
-**Flow:**
-1.  **API**: Uploads large payload to Blob Storage -> Gets `blob_url`.
-2.  **API**: Enqueues task with `blob_url` as an argument.
-3.  **Worker**: Dequeues task -> Downloads data from `blob_url` -> Processes it.
+Redis Broker 主要用于传递任务消息。将大块数据直接放进队列会增加内存、网络与序列化开销。**建议**将大数据存入对象存储，只把对象 ID 或地址传给 Worker。
 
 ```python
-# BAD: Passing large data directly
+# 大数据直接进入队列
 process_vector_data.delay(large_json_object)
 
-# GOOD: Passing a reference
+# 传递外部存储中的引用；示意代码，项目中尚未实现 upload_to_blob
 blob_url = upload_to_blob(large_json_object)
 process_vector_data.delay(blob_url)
 ```
 
-## 2. Reliability & Resilience
+当前项目的向量任务直接传递 `vector_data`，适合小规模演示；`TaskCreate` 没有限制向量列表大小。
 
-### ✅ Best Practice: Idempotency
-Workers can crash or be restarted (e.g., Spot instance preemption). The queue mechanism might redeliver the same message.
-*   **Rule**: Ensure your task logic is **idempotent**. Running the same task twice should not corrupt data or duplicate results.
-*   **Implementation**: Check if the work is already done (e.g., by checking a database record status) before starting processing.
+## 2. 重复投递与幂等
 
-### ✅ Best Practice: Graceful Shutdowns
-Configure your workers to handle `SIGTERM` signals. When a node scales down, the worker should stop accepting new tasks and finish the current one within a grace period (e.g., 60s).
+当前 Celery 配置 `task_acks_late=True` 和 `task_reject_on_worker_lost=True`。Worker 失联后任务可能重新投递。**建议**把重复提交与重复执行分开处理：提交时用请求幂等键定位同一业务请求；执行时用数据库约束、状态转移或原子操作保护副作用。当前代码未实现这些防护，仅有重试和重新投递配置。
 
-## 3. Timeouts & Latency
+## 3. 超时与进度
 
-### ⚠️ Caveat: Gateway Timeouts
-Load Balancers (Azure App Gateway, Nginx) often have a default idle timeout (e.g., 60s or 120s).
-*   **Issue**: If a client is waiting for a response (polling or SSE) and the connection is idle, the gateway might kill it.
-*   **Fix**:
-# Best Practices & Anti-Patterns for Long-Running Operations
+`POST /tasks` 应尽快返回 `202`，耗时逻辑由 Worker 执行。项目的 SSE 接口每秒读取一次 Redis Result Backend，并向客户端发送状态；它不是 Worker 直接推送。长连接需要考虑代理缓冲、读超时和客户端断线。当前代码有总时长 600 秒限制。
 
-This guide outlines critical architectural decisions, caveats, and industry-standard practices for building robust long-running API systems.
+## 4. 持久化和审计
 
-## 1. Data Handling: The Claim Check Pattern
+`Job` 保存任务 ID、状态、输入、结果与时间；`JobLog` 保存执行日志。PostgreSQL 提供持久记录，Redis Backend 提供临时进度。当前 `GET /tasks/{task_id}` 显式预加载日志，但 `GET /tasks` 没有预加载 `logs`，序列化列表时可能触发异步关系加载问题。分页参数也需要业务层的边界限制。
 
-### ⚠️ Caveat: Large Payloads in Redis
-Redis is an in-memory store designed for speed, not storage capacity. Storing large payloads (e.g., > 1MB) directly in the Redis queue can lead to:
-*   **OOM (Out of Memory)** errors.
-*   **Network Saturation** during task serialization/deserialization.
-*   **High Latency** for all operations on the Redis instance.
+## 5. 当前代码的关键边界
 
-### ✅ Best Practice: Claim Check Pattern
-Instead of sending the actual data through the queue, store the data in a blob store (like Azure Blob Storage or AWS S3) and pass only the **reference (URL/Path)** to the worker.
-
-**Flow:**
-1.  **API**: Uploads large payload to Blob Storage -> Gets `blob_url`.
-2.  **API**: Enqueues task with `blob_url` as an argument.
-3.  **Worker**: Dequeues task -> Downloads data from `blob_url` -> Processes it.
-
-```python
-# BAD: Passing large data directly
-process_vector_data.delay(large_json_object)
-
-# GOOD: Passing a reference
-blob_url = upload_to_blob(large_json_object)
-process_vector_data.delay(blob_url)
-```
-
-## 2. Reliability & Resilience
-
-### ✅ Best Practice: Idempotency
-Workers can crash or be restarted (e.g., Spot instance preemption). The queue mechanism might redeliver the same message.
-*   **Rule**: Ensure your task logic is **idempotent**. Running the same task twice should not corrupt data or duplicate results.
-*   **Implementation**: Check if the work is already done (e.g., by checking a database record status) before starting processing.
-
-### ✅ Best Practice: Graceful Shutdowns
-Configure your workers to handle `SIGTERM` signals. When a node scales down, the worker should stop accepting new tasks and finish the current one within a grace period (e.g., 60s).
-
-## 3. Timeouts & Latency
-
-### ⚠️ Caveat: Gateway Timeouts
-Load Balancers (Azure App Gateway, Nginx) often have a default idle timeout (e.g., 60s or 120s).
-*   **Issue**: If a client is waiting for a response (polling or SSE) and the connection is idle, the gateway might kill it.
-*   **Fix**:
-    *   **SSE**: Send "heartbeat" comments (`: ping\n\n`) every 15-30 seconds to keep the connection alive.
-    *   **Polling**: Ensure the API returns immediately with the current status, never block for long periods.
-
-### 4. Persistence & Audit Trails
-- **Practice**: Store job metadata and logs in a durable database (e.g., PostgreSQL, SQLite).
-- **Why**: 
-    - **Auditability**: You need to know who ran what and when.
-    - **Debugging**: Granular logs stored per-job help debug failures without grepping through massive server logs.
-    - **Recovery**: If the Redis broker crashes, the DB record remains as the source of truth.
-- **Implementation**:
-    - Create a `Job` table with `status`, `input`, `result`, and timestamps.
-    - Create a `JobLog` table linked to the `Job` for detailed execution steps.
-
-## 5. Common Anti-Patterns
-- **Database as Queue**: Don't use a SQL table as a queue (polling for "PENDING" rows). It locks rows and doesn't scale. Use a real broker like Redis or RabbitMQ.
-- **Fire and Forget**: Always track the task ID. If you don't, you can't cancel it or know if it failed.
-- **Synchronous Waiting**: Never use `task.get()` inside an API request handler. It blocks the thread and defeats the purpose of async workers.
-- **Monolithic Worker**: If you have different types of tasks (e.g., CPU-heavy vs IO-heavy), use separate queues and worker pools to prevent one type from starving the other.
+- **数据库与 Broker 无法一次提交**：当前先提交 `Job` 再入队，失败时需要补偿或 outbox 方案。
+- **取消任务存在竞争**：API 将记录设为 `CANCELLED` 后，Worker 回调仍可能将其改成 `SUCCESS` 或 `FAILED`。
+- **抓取 URL 存在 SSRF 风险**：当前用户可提交 URL，Worker 直接调用 `requests.get`；上线前需限制目标。
+- **异常处理需区分类型**：当前向量任务中的外部服务错误可能仅写入日志并继续处理，Celery 自动重试也会覆盖较广的异常类型。
+- **不要在请求处理函数中等待任务结果**：例如同步调用 Celery 的 `get()`，会使 HTTP 请求重新承担耗时工作。
+- **不同工作负载可分队列**：向量任务与抓取任务目前共用默认队列，规模变大后可根据资源需求拆分。

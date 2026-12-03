@@ -1,165 +1,95 @@
-# Architecture Overview
+# 系统架构
 
-## High-Level Design
+## 整体设计
 
-The "Long Running API Demo" implements the **Async Task Queue** pattern to handle operations that exceed standard HTTP timeouts. It decouples the **Request** (API) from the **Processing** (Worker) using a Message Broker (Redis) and a Database (PostgreSQL) for persistence.
+Long Running API Demo 使用**异步任务队列**处理超过普通 HTTP 请求时限的工作。FastAPI 接收请求，在 PostgreSQL 中保存任务记录，并通过 Redis Broker 把任务交给 Celery Worker；Worker 执行任务、写入数据库，同时把临时进度写入 Redis Result Backend。浏览器既可查询数据库状态，也可通过 SSE 接收进度。
 
 ```mermaid
 graph TD
-    Client[Client] -->|POST /tasks| API["FastAPI (Web Layer)"]
-    Client -->|GET /tasks/:id| API
+    Client[浏览器或 API 客户端] -->|POST /tasks| API[FastAPI]
+    Client -->|GET /tasks 与 GET /tasks/:id| API
     Client -->|GET /tasks/:id/stream| API
-    
-    API -->|Push Task| Redis["Redis (Broker)"]
-    API -->|Read/Write Job Status| DB[("PostgreSQL")]
-    
-    Worker["Celery Worker"] -->|Pop Task| Redis
-    Worker -->|Update Status/Logs| DB
-    Worker -->|GET - Scrape| External["External Website"]
-    
-    API -.->|Trace| Jaeger["Jaeger (Tracing)"]
-    Worker -.->|Trace| Jaeger
-    External -.->|Trace - Client| Jaeger
-    
-    subgraph "Data Layer"
-        DB
-    end
-
-    subgraph "Observability"
-        Jaeger
-    end
-    
-    subgraph "Compute Layer"
-        API
-        Worker
-    end
+    API -->|读写任务记录| DB[(PostgreSQL)]
+    API -->|提交任务| Redis[Redis Broker]
+    Worker[Celery Worker] -->|领取任务| Redis
+    Worker -->|更新进度| Redis
+    Worker -->|更新状态与日志| DB
+    Worker -->|抓取网页| External[外部网站]
+    API -.->|追踪| Jaeger[Jaeger]
+    Worker -.->|追踪| Jaeger
 ```
 
-## Components
+## 组件与代码位置
 
-### 1. Web Layer (FastAPI)
-*   **Role**: Entry point for all client requests.
-*   **Responsibilities**:
-    *   Input validation (Pydantic).
-    *   Task submission to Celery.
-    *   Persistence of Job metadata to PostgreSQL.
-    *   Querying Job status and Logs.
-    *   Real-time status streaming (SSE).
-*   **Location**: `app/api/`, `app/main.py`
+| 组件 | 作用 | 当前代码 |
+| :--- | :--- | :--- |
+| FastAPI | 参数校验、创建任务、查询与取消、SSE 输出 | `app/main.py`、`app/api/endpoints/tasks.py` |
+| Celery Worker | 执行向量模拟任务和网页抓取；维护状态及日志 | `app/worker.py` |
+| Redis | Celery Broker 和 Result Backend | `app/core/celery_app.py`、`docker-compose.yml` |
+| PostgreSQL | 持久化 `Job` 和 `JobLog` | `app/core/database.py`、`app/models/job.py` |
+| OpenTelemetry / Jaeger | 收集和查看追踪信息 | `app/core/telemetry.py`、Compose 的 `jaeger` 服务 |
+| Flower | 查看 Celery Worker 与任务 | Compose 的 `flower` 服务 |
 
-### 2. Worker Layer (Celery)
-*   **Role**: Executes background tasks.
-*   **Responsibilities**:
-    *   Processing long-running logic (CPU/IO bound).
-    *   **Web Scraping**: Fetching and parsing external websites (`requests` + `BeautifulSoup`).
-    *   Updating Job status (RUNNING, SUCCESS, FAILED) in PostgreSQL.
-    *   Writing granular progress logs to PostgreSQL.
-    *   Handling retries and cancellations.
-*   **Location**: `app/worker/`
+FastAPI 使用异步 `AsyncSession`，Celery Worker 使用同步 `Session`；它们连接同一个 PostgreSQL 数据库。应用启动时调用 `Base.metadata.create_all` 创建尚不存在的表，这不能替代数据库迁移。
 
-### 3. Message Broker (Redis)
-*   **Role**: Task queue and transport.
-*   **Responsibilities**:
-    *   Queuing tasks for workers.
-    *   Storing ephemeral task state (Celery backend).
-
-### 4. Persistence Layer (PostgreSQL)
-*   **Role**: Durable storage for Jobs and Logs.
-*   **Responsibilities**:
-    *   Storing Job metadata (ID, Status, Inputs, Results).
-    *   Storing audit logs and execution history.
-    *   Ensuring data survives application restarts.
-*   **Location**: Docker Container (`postgres:15-alpine`), `app/models/`
-*   **Note**: We use **PostgreSQL** to support high concurrency and multiple worker replicas, avoiding the file-locking issues of SQLite.
-
-### 5. Observability (OpenTelemetry & Jaeger)
-*   **Role**: Distributed Tracing.
-*   **Responsibilities**:
-    *   Visualizing the full request lifecycle (`API -> Redis -> Worker -> DB`).
-    *   Identifying performance bottlenecks and errors.
-*   **Location**: Docker Container (`jaegertracing/all-in-one`), `app/core/telemetry.py`
-
-## Modular Structure
-
-The project follows a clean, modular architecture:
+## 当前目录
 
 ```text
 app/
-├── api/              # API Layer
-│   ├── endpoints/    # Route handlers (Tasks)
-│   └── router.py     # Main router configuration
-├── core/             # Core Infrastructure
-│   ├── config.py     # Environment settings
-│   ├── database.py   # Database connection logic
-│   └── celery_app.py # Celery app configuration
-├── models/           # Data Models
-│   └── job.py        # SQLAlchemy ORM models
-├── schemas/          # Data Schemas
-│   └── job.py        # Pydantic validation schemas
-├── worker/           # Worker Layer
-│   └── tasks.py      # Celery task implementations
-└── main.py           # Application entry point
+├── api/
+│   ├── endpoints/tasks.py  # 任务接口
+│   └── router.py           # 汇总路由
+├── core/
+│   ├── config.py           # 环境配置
+│   ├── database.py         # Engine 与 Session 工厂
+│   ├── celery_app.py       # Celery 配置和任务模块注册
+│   └── telemetry.py        # 追踪配置
+├── models/job.py           # SQLAlchemy 模型
+├── schemas/job.py          # 请求与响应模型
+├── static/index.html       # 演示页面
+├── worker.py               # Celery 任务
+└── main.py                 # FastAPI 入口
 ```
 
-## Key Flows
+## 关键请求流程
 
-### Job Submission
-1.  Client POSTs to `/tasks`.
-2.  API creates a `PENDING` Job record in SQLite.
-3.  API pushes task to Redis via Celery.
-4.  API returns `202 Accepted` with `task_id`.
+### 提交任务
 
-### Job Processing
-1.  Worker pops task from Redis.
-2.  Worker updates Job status to `RUNNING` in SQLite.
-3.  Worker executes logic, writing `JobLog` entries to SQLite.
-4.  On completion, Worker updates status to `SUCCESS` or `FAILED`.
+1. 客户端发送 `POST /tasks`；Pydantic 使用 `TaskCreate` 校验请求。
+2. API 创建 `PENDING` 的 `Job`，先提交到 PostgreSQL。
+3. API 使用数据库主键作为 Celery `task_id`，向 Redis Broker 入队。
+4. API 返回 `202 Accepted`、`task_id` 和响应字段 `status: "Processing"`。数据库状态仍是 `PENDING`。
 
-### Job Cancellation
-1.  Client DELETEs `/tasks/{id}`.
-2.  API revokes the Celery task (terminating the worker process).
-3.  API updates Job status to `CANCELLED` in PostgreSQL.
+当前实现中，数据库提交和入队不在同一个原子事务中。入队失败时可能留下未被执行的 `PENDING` 记录。
 
-### Web Scraper Flow
-1.  Client submits `task_type: "web_scrape"` with URL.
-2.  Worker fetches URL using `requests` (instrumented with OpenTelemetry).
-3.  Worker parses HTML with `BeautifulSoup`.
-4.  Worker extracts metadata (Title, H1s, Links).
-5.  Worker updates DB with results.
+### 执行任务
 
-## Reliability & Fault Tolerance
+1. Worker 从 Broker 领取任务，在数据库中将状态改为 `RUNNING`。
+2. 向量任务逐步执行，调用 `self.update_state(state="PROGRESS", meta=...)` 将进度写入 Redis；`JobLog` 记录到 PostgreSQL。网页抓取任务还会请求外部 URL。
+3. 成功、失败或重试时，`DatabaseTask` 钩子更新数据库状态、结果或日志。
 
-We have implemented specific patterns to ensure the system is resilient to crashes.
+数据库的 `FAILED` 与 Celery Backend 的 `FAILURE` 是不同状态命名，不应混为同一字段。
 
-### 1. Late Acknowledgement (`acks_late`)
-*   **Problem**: By default, Celery acknowledges (removes) a task from the queue *before* execution starts. If the worker crashes mid-task, the job is lost forever.
-*   **Solution**: We enabled `task_acks_late=True`.
-*   **Effect**: The task remains in Redis until the worker explicitly signals completion. If the connection drops, Redis re-queues the task for another worker.
+### 查询、进度与取消
 
-### 2. Redis Persistence (AOF)
-*   **Problem**: Redis is in-memory. If the Redis container restarts, all pending tasks are wiped out.
-*   **Solution**: We enabled Append Only File (AOF) persistence (`--appendonly yes`).
-*   **Effect**: Redis logs every write operation to disk. On restart, it replays these logs to restore the queue state.
+- `GET /tasks` 查询数据库中的任务列表。
+- `GET /tasks/{task_id}` 查询数据库中的单个任务，并通过 `selectinload(Job.logs)` 预加载日志。
+- `GET /tasks/{task_id}/logs` 查询日志。
+- `GET /tasks/{task_id}/stream` 每秒轮询 Celery Result Backend，以 `StreamingResponse` 向浏览器发送 SSE；详见 [SSE 指南](streaming_guide.md)。
+- `DELETE /tasks/{task_id}` 向 Celery 发送撤销指令，并将数据库状态设为 `CANCELLED`。当前代码没有消除撤销与 Worker 成功回调之间的竞争。
 
-### 3. Idempotency
-*   **Problem**: With `acks_late`, a task might be delivered twice (e.g., worker finishes but crashes *before* sending the ACK).
-*   **Solution**: The worker checks the Database status before starting.
-*   **Effect**:
-    ```python
-    if job.status == "SUCCESS":
-        return result  # Skip processing
-    ```
-    This ensures that re-running a task doesn't corrupt data or waste resources.
+## 可靠性：已配置与待实现
 
-## FAQ: State Management
+- Celery 配置了 `task_acks_late=True`、`task_reject_on_worker_lost=True` 和 Redis `visibility_timeout=3600`。这些设置有助于 Worker 异常退出后的重新投递，也意味着任务可能重复执行。
+- 当前 Worker **没有**在执行前检查 `SUCCESS` 并跳过重复任务；请求侧也没有幂等键。
+- 当前 Compose 的 Redis 服务**没有**启用 AOF；不要把数据库持久化误认为队列消息也已持久化。
+- PostgreSQL 使用命名卷 `postgres_data` 保存数据库文件。正常停止和重新启动容器后，卷中的数据仍可用；删除该卷则会丢失数据。
+- 任务执行状态以数据库为持久记录，Redis 保存临时进度。Flower 用于运维观察，业务逻辑不应依赖 Flower。
 
-### 1. What if the client loses the Task ID?
-*   **Scenario**: User closes the browser tab or clears cache.
-*   **Recovery**: The client is **stateless**, but the server is **stateful**.
-*   **Solution**: The client should call `GET /tasks` to fetch the history of all submitted jobs from the Database. In a real app, you would filter this by `user_id`.
-*   **Takeaway**: Never rely solely on `localStorage`. Always allow fetching history from the server.
+## 任务 ID 丢失后如何找回
 
-### 2. Source of Truth: DB vs. Celery vs. Flower
-*   **Database (SQLite/Postgres)**: The **Ultimate Source of Truth**. It stores the permanent history, final results, and audit logs. Use this for `GET /tasks/{id}`.
-*   **Redis (Celery Backend)**: The **Hot State**. It stores ephemeral progress updates (e.g., "10% done"). Use this for real-time streaming (`GET /tasks/{id}/stream`).
-*   **Flower**: An **Admin Tool**. Use it for debugging and monitoring cluster health. **Never** build your application logic to depend on Flower's API.
+客户端可通过 `GET /tasks` 查询任务列表，演示页面也使用 `localStorage` 保存已提交的 ID。但接口目前没有用户身份或所有权过滤；真实业务应在认证后仅返回当前用户的任务。
+
+## 本地访问地址
+
+按当前 `docker-compose.yml`，API 映射到主机 `8001`，Flower 为 `5555`，Jaeger 为 `16686`，PostgreSQL 为 `5433`。这些是主机端口；容器间使用服务名和容器端口通信。

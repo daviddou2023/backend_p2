@@ -2,14 +2,14 @@
 SQLAlchemy Data Models.
 Defines the database schema for Jobs and Logs.
 """
-from sqlalchemy import Column, String, Integer, DateTime, Text, JSON, ForeignKey, Enum
-from sqlalchemy import Mapped, mapped_column
+from datetime import UTC, datetime
+
+from sqlalchemy import String, Integer, DateTime, Text, JSON, ForeignKey
+from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.orm import relationship
 from app.core.database import Base
 import uuid
-import datetime
 from enum import StrEnum
-import time
 
 class JobStatus(StrEnum):
     """
@@ -53,6 +53,6 @@ class JobLog(Base):
     job_id: Mapped[str] = mapped_column(ForeignKey("jobs.id"), index=True)  # ← 加索引
     level: Mapped[str] = mapped_column(String, default="INFO")
     message: Mapped[str] = mapped_column(Text)
-    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
 
     job: Mapped["Job"] = relationship(back_populates="logs")

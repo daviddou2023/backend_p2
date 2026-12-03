@@ -1,60 +1,53 @@
-# Real-Time Task Streaming with Server-Sent Events (SSE)
+# 使用 SSE 查看任务进度
 
-This guide details the technical implementation of real-time task progress streaming in our FastAPI application. We use **Server-Sent Events (SSE)** to push updates from the server to the client, providing a more efficient and responsive experience compared to traditional polling.
+本项目用 **Server-Sent Events（SSE）**把任务进度从 API 发往浏览器。Worker 先将临时状态写入 Redis 中的 Celery Result Backend；API 每秒读取一次，再将结果封装为 SSE。**Worker 到 API 之间是轮询，API 到浏览器之间才是 SSE。**
 
-## Foundational Concepts
+## SSE 基础
 
-### What is SSE?
-Server-Sent Events (SSE) is a standard allowing servers to push data to web pages over a single, long-lived HTTP connection. Unlike WebSockets, which are bidirectional, SSE is **unidirectional** (Server -> Client), making it perfect for status updates, news feeds, or progress bars where the client doesn't need to send data back over the same channel.
+SSE 使用一条持续打开的 HTTP 连接，由服务器单向发送文本事件。适合任务进度、通知与日志。浏览器可以使用 `EventSource` 订阅；WebSocket 则支持双向通信。
 
-### SSE vs. Polling vs. WebSockets
-
-| Feature | Short Polling | Server-Sent Events (SSE) | WebSockets |
+| 方式 | 数据方向 | 连接方式 | 本项目的用途 |
 | :--- | :--- | :--- | :--- |
-| **Direction** | Client pulls | Server pushes | Bidirectional |
-| **Connection** | New request every X sec | Single long-lived HTTP | Single long-lived TCP |
-| **Efficiency** | Low (header overhead) | High (text stream) | High (binary/text) |
-| **Complexity** | Low | Medium | High |
-| **Use Case** | Rare updates | Progress, Feeds, Logs | Chat, Games, Trading |
+| 短轮询 | 客户端反复请求 | 每次新建请求 | 可通过 `GET /tasks/{task_id}` 查询数据库状态 |
+| SSE | 服务器向客户端发送 | 一条持续的 HTTP 连接 | `GET /tasks/{task_id}/stream` 推送 Celery 状态 |
+| WebSocket | 双向 | 长连接 | 当前未实现 |
 
-For our use case (task progress), SSE is the **ideal choice** because:
-1.  We only need one-way updates (Server -> Client).
-2.  It works over standard HTTP/HTTPS (no special proxy config needed).
-3.  It has native browser support via the `EventSource` API.
+## 当前代码的执行链
 
----
+1. `app/static/index.html` 使用 `new EventSource(...)` 请求 `/tasks/{task_id}/stream`。
+2. `app/api/endpoints/tasks.py` 创建 `StreamingResponse`，响应类型为 `text/event-stream`。
+3. 生成器每秒调用 `celery_app.AsyncResult(task_id)`，读取 Redis Result Backend 中的状态和进度。
+4. 每次输出 `data: <JSON>\n\n`。浏览器在 `onmessage` 中解析 `event.data`，更新状态与进度条。
+5. Celery 结果进入就绪状态后，服务端结束流；前端在 `SUCCESS` 或 `FAILURE` 时主动调用 `close()`。
+
+```javascript
 function streamStatus(taskId) {
-    // 1. Open Connection
     const eventSource = new EventSource(`/tasks/${taskId}/stream`);
-    
-    // 2. Handle Incoming Messages
-    eventSource.onmessage = function(event) {
+
+    eventSource.onmessage = (event) => {
         const data = JSON.parse(event.data);
-        
-        // Update UI (Progress Bar, Badges, etc.)
         updateProgressBar(data);
 
-        // 3. Close Connection on Completion
-        if (data.status === 'SUCCESS' || data.status === 'FAILURE') {
+        if (data.status === "SUCCESS" || data.status === "FAILURE") {
             eventSource.close();
         }
     };
 
-    // 4. Handle Errors
-    eventSource.onerror = function(err) {
-        console.error("Stream failed:", err);
+    eventSource.onerror = (error) => {
+        console.error("Stream failed:", error);
         eventSource.close();
     };
 }
 ```
 
-**Key Technical Details:**
-*   **`new EventSource(url)`**: Initiates the GET request with `Accept: text/event-stream`.
-*   **`onmessage`**: Fires every time the server yields a `data: ...\n\n` block.
-*   **`event.data`**: Contains the string payload sent by the server.
-*   **`eventSource.close()`**: Crucial to stop the browser from keeping the connection open or reconnecting after the task is done.
+`updateProgressBar` 在上例中仅表示页面更新逻辑；实际界面代码见 `app/static/index.html`。
 
-## References
-*   [MDN Web Docs: Server-sent events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events)
-*   [FastAPI Documentation: StreamingResponse](https://fastapi.tiangolo.com/advanced/custom-response/#streamingresponse)
-*   [Celery Documentation: Task States](https://docs.celeryq.dev/en/stable/userguide/tasks.html#states)
+**状态来源要区分**：`GET /tasks/{task_id}` 读取 PostgreSQL 中的 `PENDING/RUNNING/SUCCESS/FAILED/CANCELLED`；SSE 读取 Celery Backend，可能出现 `PENDING/STARTED/PROGRESS/SUCCESS/FAILURE`。两处状态名称与更新时间不完全一致。
+
+**当前限制**：SSE 接口没有先查数据库验证任务 ID。对不存在的 ID，Celery 通常仍返回 `PENDING`，连接可能持续到 600 秒超时；当前每次轮询都会发送事件，因此代码中的 15 秒空闲心跳分支通常不会触发。代理层如启用缓冲，还需要另行配置。
+
+## 参考资料
+
+- [MDN：Server-sent events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events)
+- [FastAPI：StreamingResponse](https://fastapi.tiangolo.com/advanced/custom-response/#streamingresponse)
+- [Celery：任务状态](https://docs.celeryq.dev/en/stable/userguide/tasks.html#states)

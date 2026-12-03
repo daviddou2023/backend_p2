@@ -1,14 +1,16 @@
 from app.core.database import SessionLocal
-from app.models.job import Job, JobStatus, JobLog
-from sqlalchemy import delete
+from app.models.job import Job, JobStatus
+from sqlalchemy import select
 
 def cleanup_failed_jobs():
     db = SessionLocal()
     try:
         print("Cleaning up failed jobs...")
         # Find failed jobs
-        failed_jobs_query = db.query(Job).filter(Job.status == JobStatus.FAILED.value)
-        count = failed_jobs_query.count()
+        failed_jobs = db.scalars(
+            select(Job).where(Job.status == JobStatus.FAILED.value)
+        ).all()
+        count = len(failed_jobs)
         
         if count == 0:
             print("No failed jobs found.")
@@ -21,11 +23,12 @@ def cleanup_failed_jobs():
         # Or just delete the jobs
         
         # Get IDs to show
-        ids = [j.id for j in failed_jobs_query.all()]
+        ids = [job.id for job in failed_jobs]
         print(f"IDs to delete: {ids}")
         
         # Delete
-        failed_jobs_query.delete(synchronize_session=False)
+        for job in failed_jobs:
+            db.delete(job)
         db.commit()
         print("Cleanup complete.")
         

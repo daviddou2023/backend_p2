@@ -7,7 +7,7 @@ Follows the Async Task Queue pattern:
 """
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.future import select
+from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 # 查询 Celery 任务状态（SSE 里用到）
 from celery.result import AsyncResult
@@ -77,7 +77,7 @@ async def get_task_status(task_id: str, db: AsyncSession = Depends(get_db)):
     """
     # 预加载关联的日志集合，避免N+1查询
     result = await db.execute(select(Job).options(selectinload(Job.logs)).where(Job.id == task_id))
-    job = result.scalars().first()
+    job = result.scalar_one_or_none()
 
     if not job:
         raise HTTPException(status_code=404, detail="Task not found")
@@ -102,7 +102,7 @@ async def cancel_task(task_id: str, db: AsyncSession = Depends(get_db)):
     Cancel a running task.
     """
     result = await db.execute(select(Job).where(Job.id == task_id))
-    job = result.scalars().first()
+    job = result.scalar_one_or_none()
 
     if not job:
         raise HTTPException(status_code=404, detail="Task not found")

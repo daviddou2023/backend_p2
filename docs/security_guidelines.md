@@ -1,56 +1,35 @@
-# Security Guidelines & Best Practices 🔒
+# 安全指南 🔒
 
-This document outlines the security considerations and best practices for deploying the Long-Running API Demo in an enterprise environment.
+本文区分当前实现与上线建议。示例项目没有实现认证、任务所有权校验或完整的外部 URL 防护，不应直接作为生产环境的安全基线。
 
-## 1. Authentication & Authorization
+## 1. 认证与授权
 
-### 🚧 Current State
-The reference implementation is currently **open** (no auth) for ease of demonstration.
+### 当前状态
 
-### ✅ Best Practice: OAuth2 & OIDC
-For production, **never** allow unauthenticated access to the API.
+`/tasks` 等接口没有认证；任何能访问 API 的人都可能提交、查看或取消任务。Flower 在当前 Compose 中暴露在主机端口 `5555`，也没有配置登录保护。
 
-*   **Authentication**: Integrate with an Identity Provider (IdP) like Azure Entra ID (active Directory), Auth0, or AWS Cognito using **OpenID Connect (OIDC)**.
-*   **Authorization**: Implement **Role-Based Access Control (RBAC)**.
-    *   `Admin`: Can cancel tasks, view all jobs.
-    *   `User`: Can only submit tasks and view *their own* jobs.
-*   **Implementation**: Use `fastapi-azure-auth` or `python-jose` to validate JWT Bearer tokens in the `Dependency` layer.
+### 建议
 
-## 2. Secrets Management
+- **认证**：使用可信身份提供方，通过 OIDC 验证 JWT 等令牌。
+- **授权**：用户只可查看、取消自己的任务；管理员权限单独控制。为 `Job` 增加所有者字段及相应查询条件。
+- **Flower**：限制网络访问，并为管理界面配置认证。
 
-### ✅ Best Practice: Externalize Secrets
-**Never** commit secrets (API keys, DB passwords) to source control.
+## 2. 密钥管理
 
-*   **Development**: Use `.env` files (added to `.gitignore`).
-*   **Production**: Inject secrets as environment variables from a secure vault:
-    *   **Kubernetes**: Use Kubernetes Secrets or Azure Key Vault Provider for Secrets Store CSI Driver.
-    *   **Docker**: Use `docker secret`.
+当前 Compose 中的 PostgreSQL 凭据是演示值，不适合生产环境。不要提交真实 API Key、数据库密码或令牌；本地开发可使用忽略提交的环境文件，部署环境应由密钥管理服务注入。
 
-## 3. Network Security
+## 3. 网络与传输
 
-### ✅ Best Practice: Isolation & TLS
-*   **VNET Injection**: Deploy the API, Worker, Redis, and Postgres services within a private Virtual Network (VNET) or VPC.
-*   **TLS/SSL**: Terminate SSL at the Ingress Controller (e.g., Nginx, Azure App Gateway). Internal traffic should also be encrypted if required by compliance (mTLS).
-*   **Redis**: In this demo, Redis runs receiving connections from any IP. In production:
-    *   Bind Redis to the internal network interface only.
-    *   **Enable Password Authentication**: Set `requirepass` in `redis.conf` and configure the `CELERY_BROKER_URL` with the password.
-    *   **Disable Dangerous Commands**: Rename or disable commands like `FLUSHALL` or `CONFIG`.
+API、Worker、Redis 和 PostgreSQL 应处于受控网络内。公网入口启用 HTTPS，内部通信按环境要求配置 TLS。当前 Compose 将 Redis 的 `6379` 端口映射到主机，且未配置 Redis 密码；生产部署应限制访问并配置适当的认证。不要暴露 `FLUSHALL` 等高风险管理能力给普通业务账户。
 
-## 4. Celery Worker Security
+## 4. Celery Worker
 
-### ✅ Best Practice: Serialization & Execution
-*   **Serialization**: We explicitly use `json` serialization (`task_serializer="json"` in `celery_app.py`). **Never use `pickle`**, as it allows arbitrary code execution if an attacker can inject a message into Redis.
-*   **Root Privileges**: Run the Celery worker as a **non-root user** in the Docker container (configurable in `Dockerfile`).
+`app/core/celery_app.py` 已配置 JSON 序列化和 `accept_content=["json"]`，降低反序列化不可信消息的风险。容器运行权限仍需核对：当前 `Dockerfile` 未创建非 root 用户。Worker 的重试、重新投递和取消操作都需要结合幂等逻辑设计。
 
-## 5. Input Validation
+## 5. 输入校验与 SSRF
 
-### ✅ Best Practice: Pydantic
-We use Pydantic models (e.g., `TaskCreate`) to strictly validate all incoming data.
-*   **Sanitization**: Ensure string inputs (like URLs for the scraper) are validated to prevent SSRF (Server-Side Request Forgery) attacks.
-*   **Allowlisting**: For the scraper, maintain an allowlist of permitted domains if possible, or block internal IP ranges (e.g., `169.254.169.254` for cloud metadata services).
+`TaskCreate` 使用 Pydantic，但当前没有按任务类型强制要求 `vector_data` 或 `url`，也没有校验抓取目标是否属于允许访问的公网地址。`app/worker.py` 会对用户提供的 URL 执行 `requests.get`。上线前应限制协议、域名与解析后的 IP，阻止访问回环地址、内网地址和云元数据地址，并考虑 DNS 重绑定和重定向。
 
-## 6. Dependency Management
+## 6. 依赖与镜像
 
-### ✅ Best Practice: Vulnerability Scanning
-*   **Container Scanning**: Integrate tools like Trivy or Snyk into your CI/CD pipeline to scan `postgres`, `redis`, and your custom images for CVEs.
-*   **Python Dependencies**: Regularly run `pip-audit` or Dependabot to update libraries with known vulnerabilities.
+使用依赖审计和容器镜像扫描工具检查漏洞。当前 `requirements.txt` 有多项未固定版本；应明确兼容版本并定期更新。当前 `Dockerfile` 基于 Python 3.9，而项目模型使用需要更高 Python 版本的语法和标准库成员，部署前必须统一运行环境。
